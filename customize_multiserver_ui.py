@@ -73,6 +73,20 @@ String _gcmvpDecorateId(String rawId, int serverIdx) {
   return '$base@$host$suffix';
 }
 
+// gcmvp 连接断开通知（跨页面：远端窗口 onRemoveId -> 主窗口 handler -> 连接页）。
+// 用广播 Stream，ConnectionPageState 在 initState 订阅、dispose 取消。
+final StreamController<String> _gcmvpDisconnectCtl = StreamController<String>.broadcast();
+// 切换服务器时会主动关旧 tab 并触发 onRemoveId，用完整旧 ID 精确标记忽略这一次，
+// 避免切换后列表项被误删（新 tab 的 ID 不同，不会误伤）。
+String? gcmvpIgnoreRemoveId;
+void gcmvpNotifyDisconnect(String fullId) {
+  if (gcmvpIgnoreRemoveId != null && gcmvpIgnoreRemoveId == fullId) {
+    gcmvpIgnoreRemoveId = null;
+    return;
+  }
+  _gcmvpDisconnectCtl.add(fullId.split('@').first);
+}
+
 // ==================== gcmvp 多服务器面板 END ====================
 
 '''
@@ -83,8 +97,32 @@ _STATE_FIELDS = r'''  final _menuOpen = false.obs;
   // gcmvp: 多服务器面板状态
   int _gcmvpSelectedServer = 0;                 // 发起连接时选的服务器（0=自动）
   final List<_GcmvpConn> _gcmvpConns = [];      // 本控制端发起的连接记录
+  StreamSubscription<String>? _gcmvpDisconnectSub; // 远端断开 -> 移除列表项
 
 '''
+
+# 生命周期：initState 订阅断开通知，dispose 取消
+_LIFECYCLE_INIT_OLD = r'''    Get.put<IDTextEditingController>(_idController);
+    windowManager.addListener(this);
+  }'''
+_LIFECYCLE_INIT_NEW = r'''    Get.put<IDTextEditingController>(_idController);
+    windowManager.addListener(this);
+    // gcmvp: 订阅远端断开事件，连上的会话关闭后自动从连接列表移除
+    _gcmvpDisconnectSub = _gcmvpDisconnectCtl.stream.listen((baseId) {
+      if (!mounted) return;
+      setState(() {
+        _gcmvpConns.removeWhere((c) => c.id == baseId);
+      });
+    });
+  }'''
+
+_LIFECYCLE_DISPOSE_OLD = r'''    _idController.dispose();
+    windowManager.removeListener(this);
+    _allPeersLoader.clear();'''
+_LIFECYCLE_DISPOSE_NEW = r'''    _idController.dispose();
+    windowManager.removeListener(this);
+    _gcmvpDisconnectSub?.cancel();
+    _allPeersLoader.clear();'''
 
 # build() 里空白区：把注释行替换成面板 widget
 _BUILD_OLD = r'''            // gcmvp: minimal UI — address book and divider hidden.'''
@@ -278,6 +316,14 @@ def apply(edit_fn, insert_before_fn, log_fn):
         _STATE_FIELDS,
         "gcmvp 多服务器面板：State 字段",
     )])
+
+    # 2b) 生命周期：订阅/取消断开通知
+    edit_fn(path, [
+        (_LIFECYCLE_INIT_OLD, _LIFECYCLE_INIT_NEW,
+         "gcmvp 多服务器面板：initState 订阅断开通知"),
+        (_LIFECYCLE_DISPOSE_OLD, _LIFECYCLE_DISPOSE_NEW,
+         "gcmvp 多服务器面板：dispose 取消断开订阅"),
+    ])
 
     # 3) build 空白区放面板
     edit_fn(path, [(
