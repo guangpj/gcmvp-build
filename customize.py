@@ -477,11 +477,27 @@ edit("flutter/lib/desktop/pages/connection_page.dart", [(
     "关窗隐藏时不清空便携共享内存（修复视频流中断）",
 )])
 
-# ---------------------------------------------------------------- 录屏保存路径提示（2026-11-27 追加）
+# ---------------------------------------------------------------- 录屏保存路径提示（2026-11-27 追加，2026-11-29 改 toast）
 # 官方点录制/停止没有任何提示，且录像状态回传通道 tx=None，用户找不到文件。
-# 在 RecordingModel.toggle() 里加弹窗：开始/停止都显示录像保存目录。
-edit("flutter/lib/models/model.dart", [(
-    """    await bind.sessionRecordScreen(sessionId: sessionId, start: value);
+# 在 RecordingModel.toggle() 里用 showToast：开始/停止都在右上角弹 1 秒，无模态弹窗。
+_GCMVP_RECORD_TOAST_NEW = """    await bind.sessionRecordScreen(sessionId: sessionId, start: value);
+    // gcmvp: 右上角 1 秒 toast 提示录像状态与保存目录（无模态弹窗）。
+    try {
+      final dir = bind.mainVideoSaveDirectory(root: false);
+      showToast(
+        value ? '录像已开始 · 保存于 $dir' : '录像已保存 · $dir',
+        timeout: const Duration(seconds: 1),
+        alignment: const Alignment(0.9, -0.9),
+      );
+    } catch (_) {}
+  }
+"""
+
+# 兼容两种源：官方原始片段（无提示）与已打过旧 msgBox 补丁的源码。
+# 云编译每次干净 checkout 命中第一项；本地已补丁副本命中第二项，便于验证。
+edit("flutter/lib/models/model.dart", [
+    (
+        """    await bind.sessionRecordScreen(sessionId: sessionId, start: value);
   }
 
   updateStatus(bool status) {
@@ -489,7 +505,16 @@ edit("flutter/lib/models/model.dart", [(
     notifyListeners();
   }
 }""",
-    """    await bind.sessionRecordScreen(sessionId: sessionId, start: value);
+        _GCMVP_RECORD_TOAST_NEW + """
+  updateStatus(bool status) {
+    _start = status;
+    notifyListeners();
+  }
+}""",
+        "录屏开始/停止右上角 toast 显示保存路径 1 秒（原始源码）",
+    ),
+    (
+        """    await bind.sessionRecordScreen(sessionId: sessionId, start: value);
     // gcmvp: show where recordings are saved (official build gives no hint).
     try {
       final dir = bind.mainVideoSaveDirectory(root: false);
@@ -508,14 +533,11 @@ edit("flutter/lib/models/model.dart", [(
       }
     } catch (_) {}
   }
-
-  updateStatus(bool status) {
-    _start = status;
-    notifyListeners();
-  }
-}""",
-    "录屏开始/停止弹窗显示保存路径",
-)])
+""",
+        _GCMVP_RECORD_TOAST_NEW,
+        "录屏开始/停止右上角 toast 显示保存路径 1 秒（旧 msgBox 源码）",
+    ),
+])
 
 # 窗口标题强制改为 GCMVP（避免运行时配置仍显示 RustDesk）
 edit("flutter/lib/common.dart", [(
@@ -537,36 +559,66 @@ edit("flutter/lib/desktop/pages/connection_page.dart", [(
 # ---------------------------------------------------------------- 默认内置选项（APP_NAME）
 # 通过编译期环境变量在 workflow 注入，无需改 hbb_common 子模块源码。
 
-# ---------------------------------------------------------------- 可选：编译期注入自建服务器
+# ---------------------------------------------------------------- 编译期注入自建服务器（2026-11-29 支持多服务器）
 # 放一个 server-config.json 在脚本同目录（仓库根）即可把 hbbs 地址和公钥写死进二进制，
 # 这样 exe 名保持 gcmvp.exe、进程名保持 gcmvp、客户零配置双击即用。
-# 文件不存在或 host 为空时，本段完全跳过，不影响其它构建。
-#   {"host": "1.2.3.4", "key": "ROx6...NTQ="}
+# 文件不存在或地址为空时，本段完全跳过，不影响其它构建。
+#
+# 单服务器（向后兼容）：{"host": "1.2.3.4", "key": "ROx6...NTQ="}
+# 多服务器（推荐）：    {"hosts": ["1.2.3.4", "5.6.7.8"], "key": "ROx6...NTQ="}
+#
+# 关键：PROD_RENDEZVOUS_SERVER 保持空字符串——它非空会短路运行时服务器列表，
+#       导致控制端「切换线路」用 id@服务器 语法失效（见 PLAN-multiserver.md 3.1）。
+#       多服务器时只写 RENDEZVOUS_SERVERS 数组，由 RustDesk 原生按心跳延迟优先选路。
 import json
 _cfg_path = Path(__file__).resolve().parent / "server-config.json"
 if _cfg_path.exists():
     try:
         _cfg = json.loads(_cfg_path.read_text(encoding="utf-8"))
-        _host = str(_cfg.get("host", "")).strip()
         _key = str(_cfg.get("key", "")).strip()
-        if _host:
-            _host_with_port = _host if ":" in _host else f"{_host}:21116"
+        # hosts 数组优先，兼容旧的单 host 字段
+        _hosts_raw = _cfg.get("hosts")
+        if isinstance(_hosts_raw, list) and _hosts_raw:
+            _hosts = [str(h).strip() for h in _hosts_raw if str(h).strip()]
+        else:
+            _single = str(_cfg.get("host", "")).strip()
+            _hosts = [_single] if _single else []
+        if _hosts:
+            # RENDEZVOUS_SERVERS 里的地址不带端口（RustDesk 默认 21116）
+            _hosts_const = ", ".join(f'"{h}"' for h in _hosts)
             edit("libs/hbb_common/src/config.rs", [
+                # PROD_RENDEZVOUS_SERVER 必须留空，否则 @服务器 语法被短路
                 ('pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());',
-                 f'pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("{_host_with_port}".to_owned());',
-                 f"编译期内置 hbbs 地址 {_host_with_port}"),
+                 'pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());',
+                 f"PROD_RENDEZVOUS_SERVER 保持留空（{len(_hosts)} 台服务器，@服务器 语法才生效）"),
                 ('pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];',
-                 f'pub const RENDEZVOUS_SERVERS: &[&str] = &["{_host}"];',
-                 "公共服务器列表替换为自建地址"),
+                 f'pub const RENDEZVOUS_SERVERS: &[&str] = &[{_hosts_const}];',
+                 f"内置 {len(_hosts)} 台自建服务器: {', '.join(_hosts)}"),
             ] + ([(
                 'pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";',
                 f'pub const RS_PUB_KEY: &str = "{_key}";',
-                "内置 hbbs 公钥",
+                "内置 hbbs 公钥（多服务器共用同一把）",
             )] if _key else []), required=False)
+            print(f"[INFO] 服务器注入: {len(_hosts)} 台 {_hosts}，PROD 留空，公钥 {'已注入' if _key else '未设置'}")
         else:
-            print("[INFO] server-config.json 存在但 host 为空，跳过服务器注入")
+            print("[INFO] server-config.json 存在但 hosts/host 为空，跳过服务器注入")
     except Exception as _e:
         print(f"[WARN] server-config.json 解析失败，跳过服务器注入: {_e}")
+
+# ---------------------------------------------------------------- 多服务器 UI（B 档，2026-11-29）
+# 仅当 server-config.json 配置了多台服务器时才加装面板与服务器下拉框；
+# 单服务器构建不受影响，便于回退。
+try:
+    _multi = len(_hosts) > 1
+except NameError:
+    _multi = False
+if _multi:
+    try:
+        import customize_multiserver_ui as _msui
+        _msui.apply(edit, insert_before, log)
+        print("[INFO] 多服务器 UI 面板已应用（B 档）")
+    except Exception as _e:
+        print(f"[WARN] 多服务器 UI 补丁失败: {_e}")
 
 print("\n=== summary ===")
 from collections import Counter
