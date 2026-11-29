@@ -28,6 +28,16 @@ gcmvp 切换服务器修复（2026-11-29）：先闪退、后黑屏，两轮修�
      - 传完整旧 ID + keepId，精确匹配
      - _gcmvpSwitching 防重入（连点切换不叠加）
 
+第三轮（列表残留）：连上的会话断开后，连接列表面板里这条还在。
+  根因：_gcmvpConns 只在 onConnect 添加，没有任何移除逻辑。
+  修复：
+  - consts.dart 新增 kWindowEventGcmvpRemoveConn 事件常量。
+  - remote_tab_page.dart 的 onRemoveId（所有 tab 关闭路径的汇聚点）发事件
+    给主窗口，带上完整 tab key。
+  - desktop_home_page.dart 主窗口 handler 收到后调 gcmvpNotifyDisconnect()。
+  - connection_page.dart 里 gcmvpNotifyDisconnect 解析出 baseId，从 _gcmvpConns
+    移除；切换服务器时用 gcmvpIgnoreRemoveId（完整旧 ID）精确标记，避免误删。
+
 不碰 Rust / FFI 生成代码。
 导出 apply(edit_fn, insert_before_fn, log_fn) 供 customize.py 调用。
 """
@@ -35,7 +45,24 @@ gcmvp 切换服务器修复（2026-11-29）：先闪退、后黑屏，两轮修�
 # 1) 新事件常量：插到 GetCachedSessionData 常量之后
 _CONST_OLD = '''const String kWindowEventGetCachedSessionData = "get_cached_session_data";'''
 _CONST_NEW = '''const String kWindowEventGetCachedSessionData = "get_cached_session_data";
-const String kWindowEventGcmvpCloseConn = "gcmvp_close_conn";'''
+const String kWindowEventGcmvpCloseConn = "gcmvp_close_conn";
+const String kWindowEventGcmvpRemoveConn = "gcmvp_remove_conn";'''
+
+# 3-round: onRemoveId 发断开通知给主窗口（所有 tab 关闭路径都会经过这里）
+_REMOVE_OLD = '''  void onRemoveId(String id) async {
+    if (tabController.state.value.tabs.isEmpty) {'''
+_REMOVE_NEW = '''  void onRemoveId(String id) async {
+    // gcmvp: 通知主窗口从连接列表移除该会话（id 是完整 tab key，如 id@host?key=...）
+    rustDeskWinManager.call(WindowType.Main, kWindowEventGcmvpRemoveConn, id);
+    if (tabController.state.value.tabs.isEmpty) {'''
+
+# 3-round: 主窗口 handler 接收断开通知，转给连接页的全局流
+_HOME_HANDLER_OLD = '''      } else if (call.method == kWindowEventRemoteWindowCoords) {
+        final windowId = int.tryParse(call.arguments);'''
+_HOME_HANDLER_NEW = '''      } else if (call.method == kWindowEventGcmvpRemoveConn) {
+        gcmvpNotifyDisconnect(call.arguments);
+      } else if (call.method == kWindowEventRemoteWindowCoords) {
+        final windowId = int.tryParse(call.arguments);'''
 
 # 2) remote_tab_page handler：在 GetCachedSessionData 分支之后插入新分支
 #    锚点用该分支的结尾 + 下一个分支开头，保证唯一
@@ -118,6 +145,9 @@ _SWITCH_NEW = '''  Future<void> _gcmvpSwitchServer(_GcmvpConn conn, int newIdx) 
       // 先建立新会话（旧 tab 仍在，窗口 tab 数不为 0），再关旧会话即无此竞态。
       final oldId = _gcmvpDecorateId(conn.id, conn.serverIdx);
       final newId = _gcmvpDecorateId(conn.id, newIdx);
+      // gcmvp: 关旧 tab 会触发 onRemoveId 发断开通知；标记忽略这一次，
+      // 避免切换后列表项被误删（用完整旧 ID 精确匹配，新 tab 不受影响）。
+      gcmvpIgnoreRemoveId = oldId;
       await connect(context, newId);
       // 给新 tab 一点时间完成加入/渲染，再关旧会话
       await Future.delayed(const Duration(milliseconds: 300));
@@ -143,11 +173,21 @@ _SWITCH_NEW = '''  Future<void> _gcmvpSwitchServer(_GcmvpConn conn, int newIdx) 
 def apply(edit_fn, _insert_before_fn, log_fn):
     # consts.dart：新事件常量
     edit_fn("flutter/lib/consts.dart", [(_CONST_OLD, _CONST_NEW,
-            "switchfix: 新增 gcmvp_close_conn 事件常量")])
+            "switchfix: 新增 gcmvp_close_conn / gcmvp_remove_conn 事件常量")])
 
-    # remote_tab_page.dart：真正关 session 的分支
-    edit_fn("flutter/lib/desktop/pages/remote_tab_page.dart", [(_HANDLER_OLD, _HANDLER_NEW,
-            "switchfix: 切换时真正 sessionClose + 关 tab")])
+    # remote_tab_page.dart：真正关 session 的分支 + onRemoveId 发断开通知
+    edit_fn("flutter/lib/desktop/pages/remote_tab_page.dart", [
+        (_HANDLER_OLD, _HANDLER_NEW,
+         "switchfix: 切换时真正 sessionClose + 关 tab"),
+        (_REMOVE_OLD, _REMOVE_NEW,
+         "switchfix: onRemoveId 发断开通知给主窗口"),
+    ])
+
+    # desktop_home_page.dart：主窗口 handler 接收断开通知
+    edit_fn("flutter/lib/desktop/pages/desktop_home_page.dart", [
+        (_HOME_HANDLER_OLD, _HOME_HANDLER_NEW,
+         "switchfix: 主窗口接收断开通知"),
+    ])
 
     # connection_page.dart：防重入字段 + 切换方法替换
     edit_fn("flutter/lib/desktop/pages/connection_page.dart", [
