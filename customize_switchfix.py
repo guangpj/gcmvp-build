@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-gcmvp 切换服务器闪退修复（2026-11-29）。
+gcmvp 切换服务器修复（2026-11-29）：先闪退、后黑屏，两轮修复合并。
 
-根因：
+第一轮（闪退）根因：
   原切换逻辑用 kWindowEventGetCachedSessionData(close=true) 关旧会话，但：
   1) 该事件是「tab 跨窗口转移」专用 —— 它设 closeSessionOnDispose[id]=false，
      故意不关闭 session（因为原本新窗口会接管）。
@@ -11,15 +11,22 @@ gcmvp 切换服务器闪退修复（2026-11-29）。
      firstWhere(tab.key == id) 匹配不上，连 tab 都没关。
   结果：每切一次就泄漏一个 session/tab，切几次资源耗尽 → 闪退。
 
-修复：
+第二轮（黑屏）根因：
+  第一轮改成「真正 sessionClose + closeBy」后不再闪退，但切换后画面变黑。
+  原因是时序：closeBy 移除的是远端窗口里最后一个 tab → onRemoveId 触发
+  loopCloseWindow() 异步销毁整个远端窗口（最多 20 次 x100ms 循环 close）；
+  紧接着 connect() 把新会话塞进这个「正在关闭」的窗口 → 窗口还在但画面黑。
+
+最终修复（本文件）：
   1) consts.dart 新增 kWindowEventGcmvpCloseConn 事件常量。
-  2) remote_tab_page.dart 新增 handler 分支：远端窗口内部按前缀匹配找到
-     对应 tab，先 await bind.sessionClose(sessionId) 真正关闭会话，
-     再 closeSessionOnDispose[id]=false + tabController.closeBy(id) 关 tab
-     （设 false 是为了避免 dispose 时重复 close 已关的 session）。
-  3) connection_page.dart 的 _gcmvpSwitchServer 改调新事件，并加：
+  2) remote_tab_page.dart 的 handler：按完整 ID 精确匹配 tab（前缀兜底），
+     先 await bind.sessionClose(sessionId) 真正关会话，再 closeBy 关 tab；
+     支持 keepId 参数，显式排除刚建立的新 tab，避免误伤。
+  3) connection_page.dart 的 _gcmvpSwitchServer 改为「先连后关」：
+     - 先 await connect(newId) 建立新会话（此时旧 tab 仍在，窗口不会被关）
+     - 短暂延时后再关旧会话/旧 tab
+     - 传完整旧 ID + keepId，精确匹配
      - _gcmvpSwitching 防重入（连点切换不叠加）
-     - 前缀匹配传完整 ID（conn.id 纯 ID 由远端按前缀找 tab）
 
 不碰 Rust / FFI 生成代码。
 导出 apply(edit_fn, insert_before_fn, log_fn) 供 customize.py 调用。
@@ -46,12 +53,18 @@ _HANDLER_NEW = '''      if (close && returnValue != null && remotePage != null) 
       }
     } else if (call.method == kWindowEventGcmvpCloseConn) {
       // gcmvp: 切换服务器时真正关闭旧会话（GetCachedSessionData 只转移不关 session）。
-      // tab key 是完整 ID（id@host?key=...），传进来的是纯 ID，按前缀匹配。
+      // 优先按完整 ID 精确匹配；keepId 用于排除刚建立的新 tab（先连后关）。
       final args = jsonDecode(call.arguments);
       final id = args['id'];
-      final targets = tabController.state.value.tabs
-          .where((t) => t.key == id || t.key.startsWith('$id@'))
-          .toList();
+      final keepId = args['keepId'];
+      final allTabs = tabController.state.value.tabs;
+      var targets = allTabs.where((t) => t.key == id).toList();
+      if (targets.isEmpty) {
+        // 兼容旧版传纯 ID：按前缀匹配
+        targets = allTabs.where((t) => t.key.startsWith('$id@')).toList();
+      }
+      // 显式排除新 tab，避免误关导致黑屏
+      targets = targets.where((t) => t.key != keepId).toList();
       for (final tab in targets) {
         final page = tab.page;
         if (page is RemotePage) {
@@ -99,23 +112,30 @@ _SWITCH_NEW = '''  Future<void> _gcmvpSwitchServer(_GcmvpConn conn, int newIdx) 
     if (newIdx == conn.serverIdx || _gcmvpSwitching) return;
     _gcmvpSwitching = true;
     try {
-      // 真正关闭旧会话（远端窗口内部 sessionClose + 关 tab），传纯 ID 按前缀匹配
+      // gcmvp 黑屏修复：先连后关。
+      // 若先关最后一个 tab，onRemoveId 会 loopCloseWindow 销毁整个远端窗口，
+      // 紧接着的新会话被塞进正在关闭的窗口 → 窗口在但画面黑。
+      // 先建立新会话（旧 tab 仍在，窗口 tab 数不为 0），再关旧会话即无此竞态。
+      final oldId = _gcmvpDecorateId(conn.id, conn.serverIdx);
+      final newId = _gcmvpDecorateId(conn.id, newIdx);
+      await connect(context, newId);
+      // 给新 tab 一点时间完成加入/渲染，再关旧会话
+      await Future.delayed(const Duration(milliseconds: 300));
+      if (!mounted) {
+        _gcmvpSwitching = false;
+        return;
+      }
+      // 按完整旧 ID 精确关闭旧会话/旧 tab，keepId 排除刚建的新 tab
       await rustDeskWinManager.call(
         WindowType.RemoteDesktop,
         kWindowEventGcmvpCloseConn,
-        jsonEncode({'id': conn.id}),
+        jsonEncode({'id': oldId, 'keepId': newId}),
       );
+      setState(() {
+        conn.serverIdx = newIdx;
+        conn.targetIdx = (newIdx == 0 ? 1 : 0);
+      });
     } catch (_) {}
-    if (!mounted) {
-      _gcmvpSwitching = false;
-      return;
-    }
-    setState(() {
-      conn.serverIdx = newIdx;
-      conn.targetIdx = (newIdx == 0 ? 1 : 0);
-    });
-    final newId = _gcmvpDecorateId(conn.id, newIdx);
-    connect(context, newId);
     _gcmvpSwitching = false;
   }'''
 
