@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+gcmvp B 档多服务器 UI 补丁（2026-11-29）。
+由 customize.py 在末尾 import 调用，对 connection_page.dart 做纯 Dart 改动：
+  1) 发起连接按钮旁的服务器下拉框（自动 / 服务器1 / 服务器2）
+  2) 主界面空白区的连接列表面板（ID + 服务器标签 + 切换下拉框 + 切换按钮）
+  3) 切换 = 复用 kWindowEventGetCachedSessionData(close=true) 关旧会话 + id@host 重连
+不碰 Rust / FFI / generated bridge。
+
+本模块导出 apply(edit_fn, insert_before_fn, log_fn) 供 customize.py 调用。
+"""
+import re
+
+# 服务器别名表 + 小工具函数，插到 import 段之后（class ConnectionPage 之前）
+_HELPERS = r'''
+// ==================== gcmvp 多服务器面板（B 档）BEGIN ====================
+// 纯 Dart，不依赖 Rust/FFI。关旧会话复用 kWindowEventGetCachedSessionData(close=true)，
+// 指定服务器用 RustDesk 原生 id@host 语法（client.rs 解析）。
+
+class _GcmvpServer {
+  final String alias;
+  final String host;
+  const _GcmvpServer(this.alias, this.host);
+}
+
+// 别名表：顺序与 server-config.json 的 hosts 一致（索引 0 = 自动，不指定服务器）。
+const List<_GcmvpServer> _gcmvpServers = [
+  _GcmvpServer('自动', ''),
+  _GcmvpServer('服务器1', '150.158.236.228'),
+  _GcmvpServer('服务器2', '152.136.223.211'),
+];
+
+class _GcmvpConn {
+  final String id;          // 远程 ID（不含 @server）
+  int serverIdx;            // 当前服务器在 _gcmvpServers 中的索引
+  int targetIdx;            // 切换下拉框选中的目标服务器索引
+  _GcmvpConn({required this.id, required this.serverIdx})
+      : targetIdx = (serverIdx == 0 ? 1 : 0);
+}
+
+// 把纯 ID 按选定服务器拼成 id@host；选「自动」时不带 @（原生按延迟优先选路）。
+String _gcmvpDecorateId(String rawId, int serverIdx) {
+  final id = rawId.replaceAll(' ', '');
+  if (id.isEmpty) return id;
+  final base = id.split('@').first;
+  if (serverIdx <= 0 || serverIdx >= _gcmvpServers.length) return base;
+  final host = _gcmvpServers[serverIdx].host;
+  return host.isEmpty ? base : '$base@$host';
+}
+
+// ==================== gcmvp 多服务器面板 END ====================
+
+'''
+
+# State 字段：插到 _menuOpen 声明之后
+_STATE_FIELDS = r'''  final _menuOpen = false.obs;
+
+  // gcmvp: 多服务器面板状态
+  int _gcmvpSelectedServer = 0;                 // 发起连接时选的服务器（0=自动）
+  final List<_GcmvpConn> _gcmvpConns = [];      // 本控制端发起的连接记录
+
+'''
+
+# build() 里空白区：把注释行替换成面板 widget
+_BUILD_OLD = r'''            // gcmvp: minimal UI — address book and divider hidden.'''
+
+_BUILD_NEW = r'''            // gcmvp: 多服务器连接列表面板（替代原地址本空白区）
+            Expanded(child: _gcmvpBuildConnList()),'''
+
+# onConnect：装饰 id + 记录连接
+_ONCONNECT_OLD = r'''    var id = _idController.id;
+    connect(context, id,
+        isFileTransfer: isFileTransfer,
+        isViewCamera: isViewCamera,
+        isTerminal: isTerminal,
+        isTcpTunneling: isTcpTunneling);
+  }'''
+
+_ONCONNECT_NEW = r'''    var id = _idController.id;
+    // gcmvp: 按下拉框选定服务器拼 id@host，并记录到连接列表
+    final rawId = id.replaceAll(' ', '').split('@').first;
+    final decoratedId = _gcmvpDecorateId(rawId, _gcmvpSelectedServer);
+    setState(() {
+      final existing = _gcmvpConns.indexWhere((c) => c.id == rawId);
+      if (existing >= 0) {
+        _gcmvpConns[existing].serverIdx = _gcmvpSelectedServer;
+        _gcmvpConns[existing].targetIdx =
+            (_gcmvpSelectedServer == 0 ? 1 : 0);
+      } else {
+        _gcmvpConns.add(_GcmvpConn(id: rawId, serverIdx: _gcmvpSelectedServer));
+      }
+    });
+    connect(context, decoratedId,
+        isFileTransfer: isFileTransfer,
+        isViewCamera: isViewCamera,
+        isTerminal: isTerminal,
+        isTcpTunneling: isTcpTunneling);
+  }'''
+
+# 面板 widget + 服务器下拉框：插到 onConnect 方法之前（build 之后）
+_PANEL_METHODS = r'''  // gcmvp: 发起连接按钮旁的服务器选择下拉框
+  Widget _gcmvpBuildServerDropdown() {
+    return SizedBox(
+      width: 92,
+      height: 28,
+      child: DropdownButton<int>(
+        value: _gcmvpSelectedServer,
+        isExpanded: true,
+        underline: const SizedBox(),
+        items: [
+          for (var i = 0; i < _gcmvpServers.length; i++)
+            DropdownMenuItem<int>(
+              value: i,
+              child: Text(_gcmvpServers[i].alias,
+                  style: const TextStyle(fontSize: 12)),
+            ),
+        ],
+        onChanged: (v) {
+          if (v != null) setState(() => _gcmvpSelectedServer = v);
+        },
+      ),
+    );
+  }
+
+  // gcmvp: 连接列表面板（每行：ID + 服务器标签 + 切换下拉框 + 切换按钮）
+  Widget _gcmvpBuildConnList() {
+    if (_gcmvpConns.isEmpty) {
+      return const Center(
+        child: Text('连接列表', style: TextStyle(fontSize: 13, color: Colors.grey)),
+      );
+    }
+    return ListView.builder(
+      itemCount: _gcmvpConns.length,
+      itemBuilder: (context, index) {
+        final conn = _gcmvpConns[index];
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(conn.id,
+                        style: const TextStyle(fontSize: 13),
+                        overflow: TextOverflow.ellipsis),
+                    Text('当前: ${_gcmvpServers[conn.serverIdx].alias}',
+                        style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                  ],
+                ),
+              ),
+              DropdownButton<int>(
+                value: conn.targetIdx,
+                items: [
+                  for (var i = 1; i < _gcmvpServers.length; i++)
+                    DropdownMenuItem<int>(
+                      value: i,
+                      child: Text(_gcmvpServers[i].alias,
+                          style: const TextStyle(fontSize: 11)),
+                    ),
+                ],
+                onChanged: (v) {
+                  if (v != null) setState(() => conn.targetIdx = v);
+                },
+              ),
+              TextButton(
+                onPressed: () => _gcmvpSwitchServer(conn, conn.targetIdx),
+                child: const Text('切换', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  // gcmvp: 切换某条连接的服务器 = 关旧会话 + 用 id@新服务器重连
+  Future<void> _gcmvpSwitchServer(_GcmvpConn conn, int newIdx) async {
+    if (newIdx == conn.serverIdx) return;
+    try {
+      // 关掉该 ID 的旧 tab（复用现成窗口事件，close=true）
+      await rustDeskWinManager.call(
+        WindowType.RemoteDesktop,
+        kWindowEventGetCachedSessionData,
+        jsonEncode({'id': conn.id, 'close': true}),
+      );
+    } catch (_) {}
+    setState(() {
+      conn.serverIdx = newIdx;
+      conn.targetIdx = (newIdx == 0 ? 1 : 0);
+    });
+    final newId = _gcmvpDecorateId(conn.id, newIdx);
+    connect(context, newId);
+  }
+
+'''
+
+# 连接按钮行：在 Connect 按钮前插入服务器下拉框
+_BUTTON_OLD = r'''              child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                SizedBox(
+                  height: 28.0,
+                  child: ElevatedButton(
+                    onPressed: () {
+                      onConnect();
+                    },
+                    child: Text(translate("Connect")),
+                  ),
+                ),'''
+
+_BUTTON_NEW = r'''              child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                _gcmvpBuildServerDropdown(),
+                const SizedBox(width: 6),
+                SizedBox(
+                  height: 28.0,
+                  child: ElevatedButton(
+                    onPressed: () {
+                      onConnect();
+                    },
+                    child: Text(translate("Connect")),
+                  ),
+                ),'''
+
+
+def apply(edit_fn, insert_before_fn, log_fn):
+    path = "flutter/lib/desktop/pages/connection_page.dart"
+
+    # 0) 补 import：WindowType / rustDeskWinManager 来自 multi_window_manager.dart，
+    #    Dart 的 import 不传递，必须本文件直接导入。
+    edit_fn(path, [(
+        "import '../../models/platform_model.dart';",
+        "import '../../models/platform_model.dart';\n"
+        "import '../../utils/multi_window_manager.dart';",
+        "gcmvp 多服务器面板：导入 multi_window_manager（WindowType 等）",
+    )])
+
+    # 1) helper 类：插到 class ConnectionPage 之前
+    insert_before_fn(
+        path,
+        "class ConnectionPage extends StatefulWidget {",
+        _HELPERS,
+        "gcmvp 多服务器面板：helper 类与服务器别名表",
+        sentinel="// ==================== gcmvp 多服务器面板（B 档）BEGIN",
+    )
+
+    # 2) State 字段
+    edit_fn(path, [(
+        "  final _menuOpen = false.obs;\n",
+        _STATE_FIELDS,
+        "gcmvp 多服务器面板：State 字段",
+    )])
+
+    # 3) build 空白区放面板
+    edit_fn(path, [(
+        _BUILD_OLD,
+        _BUILD_NEW,
+        "gcmvp 多服务器面板：空白区放连接列表",
+    )])
+
+    # 4) onConnect 装饰 id + 记录
+    edit_fn(path, [(
+        _ONCONNECT_OLD,
+        _ONCONNECT_NEW,
+        "gcmvp 多服务器面板：发起连接记录服务器",
+    )])
+
+    # 5) 面板方法：插到 onConnect 注释之前
+    insert_before_fn(
+        path,
+        "  /// Callback for the connect button.",
+        _PANEL_METHODS,
+        "gcmvp 多服务器面板：列表与切换方法",
+        sentinel="  Widget _gcmvpBuildConnList() {",
+    )
+
+    # 6) 连接按钮行加服务器下拉框
+    edit_fn(path, [(
+        _BUTTON_OLD,
+        _BUTTON_NEW,
+        "gcmvp 多服务器面板：连接按钮旁加服务器下拉框",
+    )])
