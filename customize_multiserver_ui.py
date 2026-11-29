@@ -9,10 +9,27 @@ gcmvp B 档多服务器 UI 补丁（2026-11-29）。
 不碰 Rust / FFI / generated bridge。
 
 本模块导出 apply(edit_fn, insert_before_fn, log_fn) 供 customize.py 调用。
+
+重要：RustDesk 的 id@host 语法在 client.rs 里解析，指定服务器时不读内置 RS_PUB_KEY，
+只认 URL 里的 ?key= 参数（client.rs:2927-2940）。所以拼 id@host 时必须带 ?key=<公钥>，
+否则报 "key 不匹配"。公钥从 server-config.json 读取，与 Rust 注入保持同源。
 """
+import json
 import re
+from pathlib import Path
+
+# 读取 server-config.json 的公钥；找不到时留空（此时指定服务器仍会失败，但 error 更明显）
+def _load_pubkey():
+    cfg = Path(__file__).resolve().parent / "server-config.json"
+    try:
+        return str(json.loads(cfg.read_text(encoding="utf-8")).get("key", "")).strip()
+    except Exception:
+        return ""
+
+_GCMVP_KEY = _load_pubkey()
 
 # 服务器别名表 + 小工具函数，插到 import 段之后（class ConnectionPage 之前）
+# __GCMVP_PUBKEY__ 占位符在 apply() 里替换成 server-config.json 的实际公钥
 _HELPERS = r'''
 // ==================== gcmvp 多服务器面板（B 档）BEGIN ====================
 // 纯 Dart，不依赖 Rust/FFI。关旧会话复用 kWindowEventGetCachedSessionData(close=true)，
@@ -39,14 +56,21 @@ class _GcmvpConn {
       : targetIdx = (serverIdx == 0 ? 1 : 0);
 }
 
-// 把纯 ID 按选定服务器拼成 id@host；选「自动」时不带 @（原生按延迟优先选路）。
+// 指定服务器时必须带 ?key=<公钥>：client.rs 对 id@host 只认 ?key=，不读内置 RS_PUB_KEY。
+// 选「自动」时不带 @（原生按延迟优先选路，用内置公钥）。
+const String _gcmvpPubKey = '__GCMVP_PUBKEY__';
+
 String _gcmvpDecorateId(String rawId, int serverIdx) {
   final id = rawId.replaceAll(' ', '');
   if (id.isEmpty) return id;
   final base = id.split('@').first;
   if (serverIdx <= 0 || serverIdx >= _gcmvpServers.length) return base;
   final host = _gcmvpServers[serverIdx].host;
-  return host.isEmpty ? base : '$base@$host';
+  if (host.isEmpty) return base;
+  // 若在输入框手动指定了 ?key= 则复用，否则用内置公钥
+  final inlineKey = rawId.contains('?key=') ? rawId.substring(rawId.indexOf('?key=')) : '';
+  final suffix = inlineKey.isNotEmpty ? inlineKey : '?key=$_gcmvpPubKey';
+  return '$base@$host$suffix';
 }
 
 // ==================== gcmvp 多服务器面板 END ====================
@@ -225,6 +249,11 @@ _BUTTON_NEW = r'''              child: Row(mainAxisAlignment: MainAxisAlignment.
 def apply(edit_fn, insert_before_fn, log_fn):
     path = "flutter/lib/desktop/pages/connection_page.dart"
 
+    # 把公钥占位符替换成 server-config.json 里的实际值（与 Rust 内置同源）
+    helpers = _HELPERS.replace("__GCMVP_PUBKEY__", _GCMVP_KEY)
+    if not _GCMVP_KEY:
+        log_fn("WARN: server-config.json 无 key，指定服务器连接会因缺 ?key= 失败")
+
     # 0) 补 import：WindowType / rustDeskWinManager 来自 multi_window_manager.dart，
     #    Dart 的 import 不传递，必须本文件直接导入。
     edit_fn(path, [(
@@ -238,8 +267,8 @@ def apply(edit_fn, insert_before_fn, log_fn):
     insert_before_fn(
         path,
         "class ConnectionPage extends StatefulWidget {",
-        _HELPERS,
-        "gcmvp 多服务器面板：helper 类与服务器别名表",
+        helpers,
+        "gcmvp 多服务器面板：helper 类与服务器别名表（含 ?key= 公钥）",
         sentinel="// ==================== gcmvp 多服务器面板（B 档）BEGIN",
     )
 
