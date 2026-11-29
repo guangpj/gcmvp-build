@@ -619,13 +619,13 @@ if _multi:
         print("[INFO] 多服务器 UI 面板已应用（B 档）")
     except Exception as _e:
         print(f"[WARN] 多服务器 UI 补丁失败: {_e}")
-    # 切换闪退修复（2026-11-29）：真正关闭旧会话，避免孤儿 session 累积
+    # 切换修复（2026-11-29）：真正关闭旧会话 + 先连后关，避免闪退与切换后黑屏
     try:
         import customize_switchfix as _sf
         _sf.apply(edit, insert_before, log)
-        print("[INFO] 切换闪退修复已应用")
+        print("[INFO] 切换闪退/黑屏修复已应用")
     except Exception as _e:
-        print(f"[WARN] 切换闪退修复补丁失败: {_e}")
+        print(f"[WARN] 切换闪退/黑屏修复补丁失败: {_e}")
 
 print("\n=== summary ===")
 from collections import Counter
