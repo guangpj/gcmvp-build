@@ -187,7 +187,7 @@ for old, new in [
     ('ProductName = "RustDesk"', 'ProductName = "GCMVP"'),
     ('OriginalFilename = "rustdesk.exe"', 'OriginalFilename = "gcmvp.exe"'),
     ('FileDescription = "RustDesk Remote Desktop"',
-     'FileDescription = "GCMVP Remote Desktop"'),
+     'FileDescription = "GCMVP"'),
 ]:
     edit("libs/portable/Cargo.toml", old, new, "打包器资源元数据 -> GCMVP")
 
