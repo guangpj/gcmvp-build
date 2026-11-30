@@ -265,9 +265,13 @@ edit("Cargo.toml", [
     ('authors = ["rustdesk <info@rustdesk.com>"]',
      'authors = ["gcmvp <support@gcmvp.local>"]', "authors"),
     ('description = "RustDesk Remote Desktop"',
-     'description = "GCMVP Remote Desktop"', "description"),
+     'description = "GCMVP"', "description"),
     ('default-run = "rustdesk"', 'default-run = "gcmvp"', "default-run"),
     ('name = "librustdesk"', 'name = "libgcmvp"', "lib name"),
+    # winres 版本资源（任务管理器"描述"列），与 Runner.rc 保持一致
+    ('ProductName = "RustDesk"', 'ProductName = "GCMVP"', "winres ProductName"),
+    ('FileDescription = "RustDesk Remote Desktop"',
+     'FileDescription = "GCMVP"', "winres FileDescription"),
 ])
 
 # Cargo.lock 同步包名，否则 --locked 构建会直接失败
@@ -287,7 +291,7 @@ edit("build.py", [(
 # Windows 可执行资源信息
 edit("flutter/windows/runner/Runner.rc", [
     ('VALUE "FileDescription", "RustDesk Remote Desktop"',
-     'VALUE "FileDescription", "GCMVP Remote Desktop"', "FileDescription"),
+     'VALUE "FileDescription", "GCMVP"', "FileDescription"),
     ('VALUE "InternalName", "rustdesk"',
      'VALUE "InternalName", "gcmvp"', "InternalName"),
     ('VALUE "OriginalFilename", "rustdesk.exe"',
