@@ -185,56 +185,108 @@ _PANEL_METHODS = r'''  // gcmvp: 发起连接按钮旁的服务器选择下拉�
     );
   }
 
-  // gcmvp: 连接列表面板（每行：ID + 服务器标签 + 切换下拉框 + 切换按钮）
+  // gcmvp: 连接列表面板（顶部标题 + 刷新按钮，下面是每行连接）
   Widget _gcmvpBuildConnList() {
-    if (_gcmvpConns.isEmpty) {
-      return const Center(
-        child: Text('连接列表', style: TextStyle(fontSize: 13, color: Colors.grey)),
-      );
-    }
-    return ListView.builder(
-      itemCount: _gcmvpConns.length,
-      itemBuilder: (context, index) {
-        final conn = _gcmvpConns[index];
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 12),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
           child: Row(
             children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(conn.id,
-                        style: const TextStyle(fontSize: 13),
-                        overflow: TextOverflow.ellipsis),
-                    Text('当前: ${_gcmvpServers[conn.serverIdx].alias}',
-                        style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                  ],
+              const Text('当前连接列表',
+                  style: TextStyle(fontSize: 13, color: Colors.grey)),
+              const Spacer(),
+              SizedBox(
+                height: 26,
+                child: TextButton.icon(
+                  onPressed: _gcmvpRefreshConns,
+                  icon: const Icon(Icons.refresh, size: 14),
+                  label: const Text('刷新', style: TextStyle(fontSize: 12)),
                 ),
-              ),
-              DropdownButton<int>(
-                value: conn.targetIdx,
-                items: [
-                  for (var i = 1; i < _gcmvpServers.length; i++)
-                    DropdownMenuItem<int>(
-                      value: i,
-                      child: Text(_gcmvpServers[i].alias,
-                          style: const TextStyle(fontSize: 11)),
-                    ),
-                ],
-                onChanged: (v) {
-                  if (v != null) setState(() => conn.targetIdx = v);
-                },
-              ),
-              TextButton(
-                onPressed: () => _gcmvpSwitchServer(conn, conn.targetIdx),
-                child: const Text('切换', style: TextStyle(fontSize: 12)),
               ),
             ],
           ),
-        );
-      },
+        ),
+        Expanded(
+          child: _gcmvpConns.isEmpty
+              ? const Center(
+                  child: Text('暂无连接',
+                      style: TextStyle(fontSize: 13, color: Colors.grey)))
+              : ListView.builder(
+                  itemCount: _gcmvpConns.length,
+                  itemBuilder: (context, index) {
+                    final conn = _gcmvpConns[index];
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(
+                          vertical: 4, horizontal: 12),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(conn.id,
+                                    style: const TextStyle(fontSize: 13),
+                                    overflow: TextOverflow.ellipsis),
+                                Text('当前: ${_gcmvpServers[conn.serverIdx].alias}',
+                                    style: const TextStyle(
+                                        fontSize: 11, color: Colors.grey)),
+                              ],
+                            ),
+                          ),
+                          DropdownButton<int>(
+                            value: conn.targetIdx,
+                            items: [
+                              for (var i = 1; i < _gcmvpServers.length; i++)
+                                DropdownMenuItem<int>(
+                                  value: i,
+                                  child: Text(_gcmvpServers[i].alias,
+                                      style: const TextStyle(fontSize: 11)),
+                                ),
+                            ],
+                            onChanged: (v) {
+                              if (v != null) setState(() => conn.targetIdx = v);
+                            },
+                          ),
+                          TextButton(
+                            onPressed: () =>
+                                _gcmvpSwitchServer(conn, conn.targetIdx),
+                            child: const Text('切换',
+                                style: TextStyle(fontSize: 12)),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
+  }
+
+  // gcmvp: 刷新列表 = 问远端窗口要当前真实 tab 列表（逗号分隔的完整 key），
+  // 面板里已不在远端 tab 中的项删掉。纯 Dart，用现成 kWindowEventGetRemoteList。
+  Future<void> _gcmvpRefreshConns() async {
+    final res = await rustDeskWinManager.call(
+      WindowType.RemoteDesktop,
+      kWindowEventGetRemoteList,
+      null,
+    );
+    if (!mounted) return;
+    final raw = res.result;
+    setState(() {
+      if (raw == null || raw.toString().isEmpty) {
+        // 没有远端窗口 / 远端没有任何 tab：全部清空
+        _gcmvpConns.clear();
+        return;
+      }
+      final activeIds = <String>{
+        for (final key in raw.toString().split(','))
+          if (key.isNotEmpty) key.split('@').first,
+      };
+      _gcmvpConns.removeWhere((c) => !activeIds.contains(c.id));
+    });
   }
 
   // gcmvp: 切换某条连接的服务器 = 关旧会话 + 用 id@新服务器重连
