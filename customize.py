@@ -481,6 +481,64 @@ edit("flutter/lib/desktop/pages/connection_page.dart", [(
     "关窗隐藏时不清空便携共享内存（修复视频流中断）",
 )])
 
+# ---------------------------------------------------------------- CM 窗口幽灵任务栏图标修复（2026-12-12）
+# 用户实测：连接弹窗不弹了，但 Win11 任务栏偶尔残留图标，点击也唤不回窗口。
+# 根因链：hide_cm() 写死 true -> CM 窗口启动即走 hideCmWindow(isStartup:true)；
+# 官方隐藏流程 setOpacity(0) -> minimize() -> hide() 在 Win11 上会残留任务栏按钮，
+# 而我们砍掉了 start_tray()（唯一唤回入口），残留按钮点击时窗口 opacity 仍是 0。
+# 修复：隐藏窗口后 setSkipTaskbar(true) 让它从任务栏注销；显示时恢复 false。
+# try/catch 保护：macOS 等平台对 setSkipTaskbar 支持不一致，失败不影响主流程。
+edit("flutter/lib/main.dart", [
+    (
+        """    await windowManager.waitUntilReadyToShow(windowOptions, null);
+    bind.mainHideDock();
+    await Future.wait([
+      windowManager.show(),""",
+        """    await windowManager.waitUntilReadyToShow(windowOptions, null);
+    bind.mainHideDock();
+    // gcmvp: 显示 CM 窗口时恢复任务栏登记（与 hideCmWindow 成对）
+    try { await windowManager.setSkipTaskbar(false); } catch (_) {}
+    await Future.wait([
+      windowManager.show(),""",
+        "CM 窗口 startup 显示时恢复任务栏登记",
+    ),
+    (
+        """    if (await windowManager.getOpacity() != 1) {
+      await windowManager.setOpacity(1);""",
+        """    if (await windowManager.getOpacity() != 1) {
+      // gcmvp: 显示 CM 窗口时恢复任务栏登记
+      try { await windowManager.setSkipTaskbar(false); } catch (_) {}
+      await windowManager.setOpacity(1);""",
+        "CM 窗口非 startup 显示时恢复任务栏登记",
+    ),
+    (
+        """    await windowManager.minimize();
+    await windowManager.hide();
+    _isCmReadyToShow = true;""",
+        """    await windowManager.minimize();
+    await windowManager.hide();
+    // gcmvp: Win11 幽灵任务栏图标修复——从任务栏注销 CM 窗口
+    try { await windowManager.setSkipTaskbar(true); } catch (_) {}
+    _isCmReadyToShow = true;""",
+        "CM 窗口 startup 隐藏时从任务栏注销",
+    ),
+    (
+        """      await windowManager.setOpacity(0);
+      bind.mainHideDock();
+      await windowManager.minimize();
+      await windowManager.hide();
+    }""",
+        """      await windowManager.setOpacity(0);
+      bind.mainHideDock();
+      await windowManager.minimize();
+      await windowManager.hide();
+      // gcmvp: Win11 幽灵任务栏图标修复——从任务栏注销 CM 窗口
+      try { await windowManager.setSkipTaskbar(true); } catch (_) {}
+    }""",
+        "CM 窗口非 startup 隐藏时从任务栏注销",
+    ),
+])
+
 # ---------------------------------------------------------------- 录屏保存路径提示（2026-11-27 追加，2026-11-29 改 toast）
 # 官方点录制/停止没有任何提示，且录像状态回传通道 tx=None，用户找不到文件。
 # 在 RecordingModel.toggle() 里用 showToast：开始/停止都在右上角弹 1 秒，无模态弹窗。
@@ -550,13 +608,15 @@ edit("flutter/lib/common.dart", [(
     "窗口标题 -> GCMVP",
 )])
 
-# 控制端极简 UI：只保留远程 ID 输入框
+# 控制端地址本（连接记录/收藏记录）——2026-12-12 按用户要求恢复官方版
+# 之前为极简 UI 把 PeerTabPage 整块隐藏；现恢复，当前连接列表改放远程输入框右侧。
+# 两种源码都兼容：干净源码命中 new（SKIP）；已打旧极简补丁的源码命中 old（还原）。
 edit("flutter/lib/desktop/pages/connection_page.dart", [(
+    """            // gcmvp: minimal UI — address book and divider hidden.""",
     """            Divider().paddingOnly(right: 12),
             Expanded(child: PeerTabPage()),""",
-    """            // gcmvp: minimal UI — address book and divider hidden.""",
-    "控制端隐藏通讯录与分隔线",
-)])
+    "恢复官方地址本（连接记录/收藏记录）",
+)], required=False)
 
 # ---------------------------------------------------------------- 需求 5(构建命名由 workflow 处理)
 
