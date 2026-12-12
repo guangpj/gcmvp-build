@@ -124,11 +124,35 @@ _LIFECYCLE_DISPOSE_NEW = r'''    _idController.dispose();
     _gcmvpDisconnectSub?.cancel();
     _allPeersLoader.clear();'''
 
-# build() 里空白区：把注释行替换成面板 widget
-_BUILD_OLD = r'''            // gcmvp: minimal UI — address book and divider hidden.'''
+# build() 顶部 Row：把当前连接列表放到远程 ID 输入框右侧（2026-12-12 调整）。
+# 官网地址本 PeerTabPage 已恢复，不能再用旧方案占用下方空白区。
+_TOPROW_OLD = r'''            Row(
+              children: [
+                Flexible(child: _buildRemoteIDTextField(context)),
+              ],
+            ).marginOnly(top: 22),'''
 
-_BUILD_NEW = r'''            // gcmvp: 多服务器连接列表面板（替代原地址本空白区）
-            Expanded(child: _gcmvpBuildConnList()),'''
+_TOPROW_NEW = r'''            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Flexible(child: _buildRemoteIDTextField(context)),
+                const SizedBox(width: 12),
+                // gcmvp: 当前连接列表移到远程输入框右侧（不遮挡官网地址本）
+                SizedBox(
+                  width: 340,
+                  height: 190,
+                  child: Container(
+                    padding: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(13),
+                      border: Border.all(
+                          color: Theme.of(context).colorScheme.background),
+                    ),
+                    child: _gcmvpBuildConnList(),
+                  ),
+                ),
+              ],
+            ).marginOnly(top: 22),'''
 
 # onConnect：装饰 id + 记录连接
 _ONCONNECT_OLD = r'''    var id = _idController.id;
@@ -377,11 +401,11 @@ def apply(edit_fn, insert_before_fn, log_fn):
          "gcmvp 多服务器面板：dispose 取消断开订阅"),
     ])
 
-    # 3) build 空白区放面板
+    # 3) build 顶部 Row：连接列表放到远程输入框右侧
     edit_fn(path, [(
-        _BUILD_OLD,
-        _BUILD_NEW,
-        "gcmvp 多服务器面板：空白区放连接列表",
+        _TOPROW_OLD,
+        _TOPROW_NEW,
+        "gcmvp 多服务器面板：连接列表移到远程输入框右侧",
     )])
 
     # 4) onConnect 装饰 id + 记录
