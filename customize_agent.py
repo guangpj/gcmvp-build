@@ -191,6 +191,23 @@ for old, new in [
 ]:
     edit("libs/portable/Cargo.toml", old, new, "打包器资源元数据 -> GCMVP")
 
+# ---------------------------------------------------------------- 启动即提权
+# 单 exe 便携包用 res/manifest.xml 编译资源（libs/portable/build.rs 里
+# set_manifest_file 指向它）。加 requireAdministrator 让客户双击时弹一次 UAC，
+# 进程一启动就是管理员，输入注入/服务安装更稳。客户手动点开，不做开机自启，
+# 所以每次弹一次 UAC 可接受。
+_MANIFEST_ANCHOR = '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">'
+_MANIFEST_TRUST = '''<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>'''
+edit("res/manifest.xml", _MANIFEST_ANCHOR, _MANIFEST_TRUST,
+     "被控端启动即请求管理员权限（requireAdministrator）")
+
 # ---------------------------------------------------------------- 换图标
 ICON = HERE / "tools" / "gcmvp_agent.ico"
 if not ICON.is_file():
